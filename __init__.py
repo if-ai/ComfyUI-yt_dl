@@ -1,4 +1,4 @@
-from .YouTubeDL import NODE_CLASS_MAPPINGS
+from .YouTubeDL import NODE_CLASS_MAPPINGS, _log, _YtDlpLogger
 import os
 import nodes
 from aiohttp import web
@@ -48,9 +48,17 @@ async def ytdl_endpoint(request):
         os.makedirs(output_dir, exist_ok=True)
 
         if mode == 'video':
-            format_string = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-            if quality != 'highest':
-                format_string += f"[height<={quality}]"
+            if quality == 'highest':
+                format_string = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+            else:
+                # quality arrives as "360p"; the height filter needs a bare number
+                # and must constrain every alternative, not just the last one.
+                h = quality.rstrip('p')
+                format_string = (
+                    f"bestvideo[ext=mp4][height<={h}]+bestaudio[ext=m4a]"
+                    f"/best[ext=mp4][height<={h}]"
+                    f"/best[height<={h}]"
+                )
         elif mode == 'audio':
             format_string = 'bestaudio[ext=m4a]/best[ext=m4a]'
         else:
@@ -62,7 +70,28 @@ async def ytdl_endpoint(request):
             'outtmpl': outtmpl,
             'writethumbnail': True,
             'quiet': False,
+            # Never write to stdout: ComfyUI's stdout can be a closed pipe.
+            'logger': _YtDlpLogger(),
+            'noprogress': True,
+            # No http_headers / extractor_args overrides: yt-dlp sends a
+            # User-Agent matching whichever player client it impersonates, and
+            # pinning clients or skipping the webpage hides adaptive formats
+            # (caps downloads at 360p) or breaks extraction entirely.
+            # Add retry options
+            'retries': 10,
+            'fragment_retries': 10,
+            'skip_unavailable_fragments': False,
+            # Add sleep requests to avoid rate limiting
+            'sleep_interval_requests': 1,
+            'sleep_interval': 1,
+            # Add cookie support
+            'cookiefile': None,  # Will be set if cookies file exists
         }
+
+        # Check if cookies file exists in the output directory
+        cookies_file = os.path.join(output_dir, 'cookies.txt')
+        if os.path.exists(cookies_file):
+            ydl_opts['cookiefile'] = cookies_file
 
         paths = []
 
@@ -78,10 +107,31 @@ async def ytdl_endpoint(request):
                 ydl.add_post_processor(CaptureHook(ydl))
             except Exception:
                 pass
-            ydl.download([url])
+            
+            try:
+                ydl.download([url])
+            except yt_dlp.utils.DownloadError as e:
+                # Handle specific download errors
+                error_msg = str(e)
+                if 'HTTP Error 403' in error_msg:
+                    _log('[yt_dl] HTTP 403 error: YouTube is blocking the request. Trying alternative methods...')
+                    # Fall back to alternative player clients
+                    retry_opts = dict(ydl_opts)
+                    retry_opts['extractor_args'] = {'youtube': {'player_client': ['android', 'web']}}
+                    with yt_dlp.YoutubeDL(retry_opts) as ydl2:
+                        ydl2.add_post_processor(CaptureHook(ydl2))
+                        ydl2.download([url])
+                else:
+                    _log(f'[yt_dl] Download error: {error_msg}')
+                    raise
+            except Exception as e:
+                _log(f'[yt_dl] Unexpected error during download: {str(e)}')
+                raise
 
         file_path = paths[-1] if paths else ''
         return web.json_response({'file_path': file_path})
+    except yt_dlp.utils.DownloadError as e:
+        return web.json_response({'error': f'Download failed: {str(e)}'}, status=400)
     except Exception as e:
-        return web.json_response({'error': str(e)}, status=500)
+        return web.json_response({'error': f'Unexpected error: {str(e)}'}, status=500)
 
